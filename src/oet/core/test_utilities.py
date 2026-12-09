@@ -3,13 +3,20 @@ Utilities used in the test suite
 """
 
 import multiprocessing as mp
+import os
+import shutil
+import signal
 import socket
 import subprocess
+import sys
 import time
+import unittest
 from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+import psutil
 
 if TYPE_CHECKING:
     from multiprocessing.queues import Queue
@@ -60,6 +67,53 @@ def read_result_file(filename: str | Path) -> tuple[int, float, list[float]]:
     return num_atoms, energy, gradients
 
 
+def read_hess_file(filename: str | Path) -> list[float]:
+    """
+    Reads the .hess file written by write_hess_output and returns the flattened,
+    row-major Hessian matrix.
+
+    Parameters
+    ----------
+    filename: str | Path
+        Name of the .hess file
+
+    Returns
+    -------
+    list[float]: flattened, row-major Hessian matrix of length ndim**2
+
+    Raises
+    ------
+    OSError: Failing to open file
+    ValueError: Failed to convert the input to int/float, or malformed file
+    """
+    with open(filename) as f:
+        lines = f.readlines()
+
+    for i, line in enumerate(lines):
+        if line.strip() == "$hessian":
+            ndim = int(lines[i + 1])
+            block_lines = lines[i + 2 :]
+            break
+    else:
+        raise ValueError(f"No $hessian block found in {filename}")
+
+    matrix = [[0.0] * ndim for _ in range(ndim)]
+    pos = 0
+    while pos < len(block_lines):
+        header_cols = [int(c) for c in block_lines[pos].split()]
+        pos += 1
+        for row in range(ndim):
+            fields = block_lines[pos].split()
+            pos += 1
+            row_index = int(fields[0])
+            for col, value in zip(header_cols, fields[1:]):
+                matrix[row_index][col] = float(value)
+        if len(header_cols) < 5 or header_cols[-1] == ndim - 1:
+            break
+
+    return [value for row in matrix for value in row]
+
+
 def write_input_file(
     filename: str | Path,
     xyz_filename: Path,
@@ -68,6 +122,7 @@ def write_input_file(
     ncores: int,
     do_gradient: int | bool,
     pointcharges_filename: str | None = None,
+    do_hessian: int | bool = 0,
 ) -> None:
     """
     Write an input file for the extopt wrapper script with the given parameters.
@@ -88,6 +143,8 @@ def write_input_file(
         Compute gradient (1) or not (0)
     pointcharges_filename: str | None = None
         optional filename of the pointcharges
+    do_hessian: int, default: 0
+        Compute Hessian (1) or not (0)
     """
 
     # Validate inputs (basic checks)
@@ -101,6 +158,10 @@ def write_input_file(
         do_gradient = int(do_gradient)
     if do_gradient not in (0, 1):
         raise ValueError("do_gradient must be 0 or 1")
+    if type(do_hessian) is bool:
+        do_hessian = int(do_hessian)
+    if do_hessian not in (0, 1):
+        raise ValueError("do_hessian must be 0 or 1")
 
     with open(filename, "w") as f:
         f.write(f"{xyz_filename} # xyz filename: string, ending in '.xyz'\n")
@@ -112,6 +173,7 @@ def write_input_file(
             f.write(f"{pointcharges_filename} # point charge filename: string (optional)\n")
         else:
             f.write("\n")  # Write a blank line if no point charges file given
+        f.write(f"{do_hessian} # do Hessian: 0 or 1\n")
 
 
 def write_xyz_file(filename: str | Path, atoms: list[tuple[str, float, float, float]]) -> None:
@@ -233,7 +295,7 @@ def _worker(
 
 
 def wait_for_server(
-    process: subprocess.Popen[str],
+    process: subprocess.Popen[Any],
     ip_port: str,
     timeout: float = 60.0,
     poll_interval: float = 0.1,
@@ -243,7 +305,7 @@ def wait_for_server(
 
     Parameters
     ----------
-    process: subprocess.Popen[str]
+    process: subprocess.Popen[Any]
         The subprocess used for starting the server.
     id_port: str
         The server address.
@@ -278,6 +340,128 @@ def wait_for_server(
         time.sleep(poll_interval)
 
     raise TimeoutError(f"Server did not become ready within {timeout:.0f} s.")
+
+
+def find_script(name: str) -> Path:
+    """
+    Resolve an oet script from PATH.
+
+    Parameters
+    ----------
+    name: str
+        Name of the script like "oet_<calc_name>".
+
+    Returns
+    -------
+    Path
+        Path to the script.
+    """
+    resolved = shutil.which(name)
+    if resolved is None:
+        raise RuntimeError(
+            f"The '{name}' script was not found in PATH. "
+            "Run the tests with the project's virtual environment activated."
+        )
+    return Path(resolved)
+
+
+def download_models(
+    script: str | Path,
+    model_args: list[list[str]],
+    timeout: float,
+    skip_on_failure: bool = False,
+) -> None:
+    """
+    Download model files into the cache directory used for actual oet calculations.
+
+    Parameters
+    ----------
+    script: str | Path
+        Standalone oet script supporting --download-only.
+    model_args: list[list[str]]
+        One list of arguments per model selection.
+    timeout: float
+        Maximum time (seconds) for each download.
+    skip_on_failure: bool, default: False
+        Skip the tests if the download fails or times out. Otherwise raise.
+    """
+    print("Checking the model files and downloading them if necessary.")
+    for args in model_args:
+        try:
+            subprocess.run([script, "--download-only", *args], check=True, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            msg = "Loading the model files timed out. Please check your internet connection."
+            if skip_on_failure:
+                raise unittest.SkipTest(msg) from e
+            raise TimeoutError(f"{msg} Consider increasing the timeout.") from e
+        except subprocess.CalledProcessError as e:
+            msg = "Loading the model files failed."
+            if skip_on_failure:
+                raise unittest.SkipTest(msg) from e
+            raise RuntimeError(msg) from e
+
+
+def start_server(
+    calculator: str,
+    ip_port: str,
+    nthreads: int = 2,
+    log_file: str | Path = "server.out",
+) -> subprocess.Popen[bytes]:
+    """
+    Start an oet server and wait until it accepts connections.
+
+    Parameters
+    ----------
+    calculator: str
+        Calculator served by the server.
+    ip_port: str
+        Address the server binds to.
+    nthreads: int, default: 2
+        Number of server threads.
+    log_file: str | Path, default: "server.out"
+        File the server log is appended to.
+
+    Returns
+    -------
+    subprocess.Popen[bytes]
+        The server process. Shut it down with `stop_server`.
+    """
+    server_out = Path(log_file).resolve()
+    print(f"Starting the server. A detailed server log can be found on file {server_out}")
+    with open(server_out, "a") as f:
+        server = subprocess.Popen(
+            [find_script("oet_server"), calculator, "--bind", ip_port, "--nthreads", str(nthreads)],
+            stdout=f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    try:
+        wait_for_server(process=server, ip_port=ip_port, timeout=30.0)
+    except BaseException:
+        stop_server(server)
+        raise
+    return server
+
+
+def stop_server(server: subprocess.Popen[Any]) -> None:
+    """
+    Shut down a server started with start_server, including its child processes.
+
+    Parameters
+    ----------
+    server: subprocess.Popen[Any]
+        The server process.
+    """
+    if server.poll() is None:
+        print("Killing the server.")
+        if sys.platform == "win32":
+            # No process groups on Windows: terminate the worker processes, then the server
+            parent = psutil.Process(server.pid)
+            for proc in [*parent.children(recursive=True), parent]:
+                proc.terminate()
+        else:
+            os.killpg(os.getpgid(server.pid), signal.SIGTERM)
+        server.wait(timeout=10)
 
 
 class TimeoutCallError(StrEnum):
